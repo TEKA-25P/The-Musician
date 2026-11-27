@@ -40,7 +40,8 @@ window.tailwind.config = {
 
 const pdfJsUrl = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
 const midiModuleUrl = 'https://cdn.jsdelivr.net/npm/@tonejs/midi@2.0.28/+esm';
-const toneModuleUrl = 'https://cdn.jsdelivr.net/npm/tone@14.8.49/+esm';
+const soundfontModuleUrl = 'https://cdn.jsdelivr.net/npm/smplr@1.2.1/+esm';
+const midiScheduleLeadSeconds = 0.1;
 let pdfJsPromise;
 let midiLibrariesPromise;
 let activeMidiPlayback;
@@ -218,7 +219,7 @@ function initializeSheetAudioPlayer() {
 
     const description = document.createElement('p');
     description.className = 'sheet-audio-description';
-    description.textContent = 'Choose an instrument to play its MIDI recording.';
+    description.textContent = 'Choose an instrument to play its MIDI recording with sampled sounds.';
 
     const controls = document.createElement('div');
     controls.className = 'sheet-audio-controls';
@@ -248,11 +249,15 @@ function initializeSheetAudioPlayer() {
     const progressRow = document.createElement('div');
     progressRow.className = 'sheet-audio-progress-row';
 
-    const progress = document.createElement('progress');
+    const progress = document.createElement('input');
+    progress.type = 'range';
     progress.className = 'sheet-audio-progress';
+    progress.min = 0;
     progress.max = 1;
+    progress.step = 0.1;
     progress.value = 0;
-    progress.setAttribute('aria-label', 'Audio playback progress');
+    progress.disabled = true;
+    progress.setAttribute('aria-label', 'Seek through audio');
 
     const progressLabel = document.createElement('span');
     progressLabel.className = 'sheet-audio-time';
@@ -278,6 +283,8 @@ function initializeSheetAudioPlayer() {
         playButton.disabled = !available;
         playButton.textContent = '▶ Play';
         progress.value = 0;
+        progress.max = 1;
+        progress.disabled = true;
         progressLabel.textContent = '00:00 / 00:00';
         status.textContent = available
             ? `${selectedInstrument.label} MIDI is ready.`
@@ -285,6 +292,21 @@ function initializeSheetAudioPlayer() {
     }
 
     instrumentSelect.addEventListener('change', updateInstrument);
+    progress.addEventListener('input', () => {
+        const playback = activeMidiPlayback;
+        if (!playback || playback.progress !== progress) return;
+
+        playback.isSeeking = true;
+        progressLabel.textContent =
+            `${formatMidiTime(Number(progress.value))} / ${formatMidiTime(playback.duration)}`;
+    });
+    progress.addEventListener('change', () => {
+        const playback = activeMidiPlayback;
+        if (!playback || playback.progress !== progress) return;
+
+        playback.isSeeking = false;
+        seekMidiPlayback(playback, Number(progress.value));
+    });
     playButton.addEventListener('click', () => {
         if (activeMidiPlayback && activeMidiPlayback.button === playButton) {
             stopMidiPlayback('Playback stopped.');
@@ -320,17 +342,62 @@ function formatMidiTime(seconds) {
 }
 
 function updateMidiProgress(playback) {
-    const elapsed = Math.min(playback.Tone.Transport.seconds, playback.duration);
-    playback.progress.value = playback.duration ? elapsed / playback.duration : 0;
+    if (playback.isSeeking) return;
+
+    const elapsed = Math.min(
+        Math.max(
+            playback.audioContext.currentTime - playback.startTime + midiScheduleLeadSeconds,
+            0
+        ),
+        playback.duration
+    );
+    playback.progress.value = elapsed;
     playback.progressLabel.textContent =
         `${formatMidiTime(elapsed)} / ${formatMidiTime(playback.duration)}`;
+}
+
+function scheduleMidiNotes(playback, position) {
+    playback.instrument.stop();
+    playback.startTime = playback.audioContext.currentTime + midiScheduleLeadSeconds - position;
+
+    playback.notes.forEach(note => {
+        const noteEnd = note.time + note.duration;
+        if (noteEnd <= position) return;
+
+        const noteStart = Math.max(note.time, position);
+        playback.instrument.start({
+            note: note.midi,
+            time: playback.startTime + noteStart,
+            duration: noteEnd - noteStart,
+            velocity: Math.round(note.velocity * 127)
+        });
+    });
+
+    window.clearTimeout(playback.timeout);
+    playback.timeout = window.setTimeout(
+        () => {
+            if (activeMidiPlayback === playback) {
+                stopMidiPlayback('Playback finished.');
+            }
+        },
+        Math.max(playback.duration - position, 0) * 1000 + 500
+    );
+    updateMidiProgress(playback);
+}
+
+function seekMidiPlayback(playback, position) {
+    const seekPosition = Math.min(Math.max(position, 0), playback.duration);
+    playback.progress.value = seekPosition;
+    playback.progressLabel.textContent =
+        `${formatMidiTime(seekPosition)} / ${formatMidiTime(playback.duration)}`;
+    scheduleMidiNotes(playback, seekPosition);
 }
 
 function loadMidiLibraries() {
     if (!midiLibrariesPromise) {
         midiLibrariesPromise = Promise.all([
             import(midiModuleUrl),
-            import(toneModuleUrl)
+            import(soundfontModuleUrl)
         ]);
     }
     return midiLibrariesPromise;
@@ -344,12 +411,14 @@ function stopMidiPlayback(statusMessage) {
     window.clearTimeout(playback.timeout);
     window.clearInterval(playback.progressInterval);
     updateMidiProgress(playback);
-    if (statusMessage === 'Playback finished.') playback.progress.value = 1;
-    playback.Tone.Transport.stop();
-    playback.Tone.Transport.cancel(0);
-    playback.Tone.Transport.position = 0;
-    playback.part.dispose();
-    playback.synth.dispose();
+    if (statusMessage === 'Playback finished.') {
+        playback.progress.value = playback.duration;
+    }
+    playback.progress.disabled = true;
+    playback.instrument.dispose();
+    playback.audioContext.close().catch(error => {
+        console.error('Error closing MIDI audio context:', error);
+    });
     playback.button.textContent = '▶ Play';
     playback.button.disabled = false;
     playback.instrumentSelect.disabled = false;
@@ -363,23 +432,30 @@ async function startMidiPlayback(midiUrl, controls) {
     stopMidiPlayback('Playback stopped.');
     button.disabled = true;
     instrumentSelect.disabled = true;
+    progress.disabled = true;
+    progress.value = 0;
+    progress.max = 1;
+    progressLabel.textContent = '00:00 / 00:00';
     button.textContent = 'Loading MIDI...';
     status.textContent = 'Loading MIDI playback...';
 
-    let Tone;
-    let synth;
-    let part;
+    let audioContext;
+    let instrument;
 
     try {
-        const [midiModule, toneModule] = await loadMidiLibraries();
-        Tone = toneModule;
-        await Tone.start();
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextClass) {
+            throw new Error('This browser does not support Web Audio.');
+        }
 
+        audioContext = new AudioContextClass();
+        await audioContext.resume();
+
+        const [midiModule, soundfontModule] = await loadMidiLibraries();
         const response = await fetch(midiUrl);
         if (!response.ok) {
             throw new Error(`Failed to load MIDI file (${response.status}).`);
         }
-
         const midi = new midiModule.Midi(await response.arrayBuffer());
         const notes = midi.tracks.flatMap(track => track.notes);
         if (!notes.length) throw new Error('The MIDI file contains no playable notes.');
@@ -387,58 +463,52 @@ async function startMidiPlayback(midiUrl, controls) {
             (lastNoteEnd, note) => Math.max(lastNoteEnd, note.time + note.duration),
             Math.max(midi.duration, 0.1)
         );
+        progress.min = 0;
+        progress.max = duration;
+        progress.step = 0.1;
 
-        synth = new Tone.PolySynth(Tone.Synth, {
-            oscillator: { type: 'triangle' },
-            envelope: { attack: 0.01, decay: 0.2, sustain: 0.25, release: 0.8 }
-        }).toDestination();
-
-        Tone.Transport.stop();
-        Tone.Transport.cancel(0);
-        Tone.Transport.position = 0;
-        part = new Tone.Part((time, note) => {
-            synth.triggerAttackRelease(note.name, note.duration, time, note.velocity);
-        }, notes.map(note => [note.time, note]));
-        part.start(0);
-        Tone.Transport.start();
+        const selectedInstrument = instrumentSelect.value === 'guitar'
+            ? 'acoustic_guitar_nylon'
+            : 'acoustic_grand_piano';
+        instrument = soundfontModule.Soundfont(audioContext, {
+            instrument: selectedInstrument,
+            notesToLoad: { notes: [...new Set(notes.map(note => note.midi))] }
+        });
+        status.textContent = `Loading sampled ${instrumentSelect.value} sounds...`;
+        await instrument.ready;
 
         const playback = {
-            Tone,
-            part,
-            synth,
+            audioContext,
+            instrument,
+            startTime: 0,
+            notes,
             button,
             instrumentSelect,
             progress,
             progressLabel,
             status,
             duration,
+            isSeeking: false,
             timeout: null,
             progressInterval: null
         };
         activeMidiPlayback = playback;
+        progress.disabled = false;
+        scheduleMidiNotes(playback, 0);
         button.textContent = '■ Stop';
         status.textContent = 'Playing MIDI.';
         playback.progressInterval = window.setInterval(
             () => updateMidiProgress(playback),
             100
         );
-        playback.timeout = window.setTimeout(
-                () => {
-                    if (activeMidiPlayback === playback) {
-                        stopMidiPlayback('Playback finished.');
-                    }
-                },
-                duration * 1000 + 500
-            );
     } catch (error) {
         console.error('Error playing MIDI:', error);
-        if (Tone) {
-            Tone.Transport.stop();
-            Tone.Transport.cancel(0);
-            Tone.Transport.position = 0;
+        if (instrument) instrument.dispose();
+        if (audioContext && audioContext.state !== 'closed') {
+            await audioContext.close().catch(closeError => {
+                console.error('Error closing MIDI audio context:', closeError);
+            });
         }
-        if (part) part.dispose();
-        if (synth) synth.dispose();
         button.textContent = '▶ Play';
         status.textContent = `Unable to play MIDI: ${error.message}`;
     } finally {
