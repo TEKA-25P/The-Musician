@@ -332,16 +332,134 @@ p {
 .pdf-viewer-container {
     width: 100%;
     max-width: 800px;
-    height: auto;
+    max-height: 78vh;
     margin: 20px auto;
-    overflow-y: auto;
-    background-color: #f0f0f0;
-    border: 1px solid #ddd;
-    border-radius: 8px;
-    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+    overflow: auto;
+    background: transparent;
     position: relative;
     -webkit-overflow-scrolling: touch;
     z-index: 2;
+}
+
+.pdf-viewer-container[hidden] {
+    display: none;
+}
+
+.pdf-page-navigation {
+    position: static;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    width: min(100%, 320px);
+    margin: 14px auto 0;
+    padding: 9px 12px;
+    border: 1px solid rgba(148, 163, 184, 0.26);
+    border-radius: 14px;
+    color: #e2e8f0;
+    background: rgba(15, 23, 42, 0.82);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+    backdrop-filter: blur(12px);
+}
+
+.pdf-page-count {
+    color: inherit;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+}
+
+.pdf-page-button {
+    min-height: 34px;
+    padding: 6px 12px;
+    border: 1px solid rgba(148, 163, 184, 0.45);
+    border-radius: 8px;
+    color: #e2e8f0;
+    background: rgba(51, 65, 85, 0.88);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.pdf-page-button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.pdf-page-button:focus-visible {
+    outline: 2px solid #67e8f9;
+    outline-offset: 2px;
+}
+
+.pdf-page-image {
+    display: block;
+    width: 100%;
+    height: auto;
+    margin: 0;
+    background: #fff;
+}
+
+.pdf-page-frame {
+    position: relative;
+    width: 100%;
+    line-height: 0;
+    overflow: hidden;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 8px;
+    background: #fff;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+}
+
+.score-marker-overlay {
+    position: absolute;
+    z-index: 1;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    pointer-events: none;
+}
+
+.score-marker-overlay > :not(.score-note-glow) {
+    visibility: hidden !important;
+}
+
+.score-marker-overlay .score-note-glow,
+.score-marker-overlay .score-note-glow * {
+    visibility: visible !important;
+    color: var(--score-note-color) !important;
+    fill: var(--score-note-color) !important;
+    stroke: var(--score-note-color) !important;
+}
+
+.score-note-glow {
+    filter:
+        drop-shadow(0 0 0.45px var(--score-note-color))
+        drop-shadow(0 0 1.15px var(--score-note-color));
+    animation: score-note-glow-pulse 380ms ease-out both;
+}
+
+@keyframes score-note-glow-pulse {
+    0% {
+        opacity: 0.7;
+        filter:
+            drop-shadow(0 0 0.15px var(--score-note-color))
+            drop-shadow(0 0 0.4px var(--score-note-color));
+    }
+
+    45% {
+        opacity: 1;
+        filter:
+            drop-shadow(0 0 0.6px var(--score-note-color))
+            drop-shadow(0 0 1.8px var(--score-note-color));
+    }
+
+    100% {
+        opacity: 1;
+        filter:
+            drop-shadow(0 0 0.45px var(--score-note-color))
+            drop-shadow(0 0 1.15px var(--score-note-color));
+    }
 }
 
 .pdf-page-canvas {
@@ -568,6 +686,10 @@ p {
     background: #111827;
 }
 
+.score-sync-viewer[hidden] {
+    display: none;
+}
+
 .sheet-audio-container {
     position: relative;
     z-index: 1;
@@ -602,6 +724,193 @@ p {
     align-items: flex-end;
     gap: 12px;
     margin: 20px 0 16px;
+}
+
+.sheet-audio-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 24px;
+    margin: 4px 0 18px;
+}
+
+.sheet-audio-option {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    color: #d5deed;
+    font-size: 14px;
+    cursor: pointer;
+}
+
+.sheet-audio-option input {
+    width: 17px;
+    height: 17px;
+    accent-color: #22d3ee;
+}
+
+.instrument-visualizer {
+    margin: 16px 0 20px;
+    padding: 16px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 14px;
+    background: rgba(15, 23, 42, 0.82);
+}
+
+.instrument-visualizer[hidden] {
+    display: none;
+}
+
+.instrument-visualizer.is-guitar,
+.instrument-visualizer.is-piano {
+    overflow-x: auto;
+}
+
+.instrument-visualizer h3 {
+    margin: 0 0 14px;
+    color: #cbd5e1;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.piano-keyboard {
+    position: relative;
+    display: flex;
+    width: max(100%, 1800px);
+    min-width: 1800px;
+    height: 160px;
+    overflow: hidden;
+    border: 1px solid #020617;
+    border-radius: 5px;
+    background: #0f172a;
+}
+
+.piano-key {
+    position: relative;
+}
+
+.piano-key-white {
+    flex: 1 1 0;
+    border-right: 1px solid #64748b;
+    border-radius: 0 0 4px 4px;
+    background: linear-gradient(180deg, #fff 0%, #e2e8f0 100%);
+}
+
+.piano-key-white span {
+    pointer-events: none;
+}
+
+.piano-key-white .piano-key-label {
+    position: absolute;
+    right: 2px;
+    bottom: 5px;
+    left: 2px;
+    color: #64748b;
+    font-size: 10px;
+    text-align: center;
+}
+
+.piano-key-black {
+    position: absolute;
+    z-index: 1;
+    top: 0;
+    height: 62%;
+    border: 1px solid #020617;
+    border-radius: 0 0 4px 4px;
+    background: linear-gradient(180deg, #334155 0%, #020617 100%);
+}
+
+.piano-key.is-active {
+    background: var(--note-color, #22d3ee);
+    box-shadow: inset 0 0 12px rgba(8, 15, 30, 0.28), 0 0 12px var(--note-color, #22d3ee);
+}
+
+.piano-key-black.is-active {
+    border-color: var(--note-color, #22d3ee);
+}
+
+.guitar-fretboard {
+    display: grid;
+    grid-template-rows: repeat(6, minmax(24px, 1fr));
+    min-width: 600px;
+    overflow: hidden;
+    border: 2px solid #422006;
+    border-radius: 6px;
+    background: linear-gradient(90deg, #78350f, #451a03);
+}
+
+.guitar-string-row {
+    display: grid;
+    grid-template-columns: repeat(25, minmax(24px, 1fr));
+    min-width: 600px;
+}
+
+.guitar-fret-cell {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 24px;
+    border-right: 2px solid rgba(226, 232, 240, 0.66);
+    border-bottom: 1px solid rgba(226, 232, 240, 0.66);
+}
+
+.guitar-string-row:last-child .guitar-fret-cell {
+    border-bottom: 0;
+}
+
+.guitar-fret-cell::before {
+    position: absolute;
+    top: 50%;
+    right: 0;
+    left: 0;
+    height: 1px;
+    background: rgba(226, 232, 240, 0.72);
+    content: "";
+}
+
+.guitar-fret-cell.has-position-marker::after {
+    position: absolute;
+    z-index: 1;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: rgba(226, 232, 240, 0.55);
+    content: "";
+}
+
+.guitar-fret-cell.is-active {
+    background: var(--note-color, #22d3ee);
+    box-shadow: inset 0 0 10px rgba(8, 15, 30, 0.28), 0 0 12px var(--note-color, #22d3ee);
+}
+
+.guitar-fret-cell.is-active::before {
+    background: #ecfeff;
+}
+
+.piano-key.is-triggered,
+.guitar-fret-cell.is-triggered {
+    animation: instrument-note-retrigger 320ms ease-out;
+}
+
+@keyframes instrument-note-retrigger {
+    0% {
+        filter: brightness(1.7);
+    }
+
+    100% {
+        filter: brightness(1);
+    }
+}
+
+.guitar-fret-cell span {
+    position: absolute;
+    z-index: 2;
+    padding: 1px 3px;
+    border-radius: 4px;
+    color: #f8fafc;
+    background: rgba(15, 23, 42, 0.8);
+    font-size: 9px;
 }
 
 .sheet-audio-instrument-control {
