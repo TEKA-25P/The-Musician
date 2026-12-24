@@ -46,6 +46,8 @@ let pdfJsPromise;
 let midiLibrariesPromise;
 let activeMidiPlayback;
 let pendingMidiButton;
+const scoreSyncStates = new WeakMap();
+const pdfDocuments = new WeakMap();
 
 function loadPdfJs() {
     if (window.pdfjsLib) return Promise.resolve();
@@ -64,9 +66,12 @@ function loadPdfJs() {
     return pdfJsPromise;
 }
 
-async function renderPdfPage(pdf, pageNumber, container, isCurrentRequest) {
+async function renderPdfPage(pdf, pageNumber, container, requestId, pageRequestId) {
     const page = await pdf.getPage(pageNumber);
-    if (!isCurrentRequest()) return;
+    if (
+        container.dataset.pdfRequestId !== requestId
+        || container.dataset.pdfPageRequestId !== pageRequestId
+    ) return;
 
     const containerWidth = container.clientWidth || 600;
     const unscaledViewport = page.getViewport({ scale: 1.0 });
@@ -80,8 +85,67 @@ async function renderPdfPage(pdf, pageNumber, container, isCurrentRequest) {
     canvas.className = 'pdf-page-canvas';
     canvas.height = viewport.height;
     canvas.width = viewport.width;
-    container.appendChild(canvas);
     await page.render({ canvasContext: context, viewport }).promise;
+    if (
+        container.dataset.pdfRequestId !== requestId
+        || container.dataset.pdfPageRequestId !== pageRequestId
+    ) return;
+
+    const image = document.createElement('img');
+    image.className = 'pdf-page-image';
+    image.alt = `Sheet music page ${pageNumber}`;
+    image.src = canvas.toDataURL('image/png');
+    const pageFrame = document.createElement('div');
+    pageFrame.className = 'pdf-page-frame';
+    pageFrame.dataset.pageNumber = String(pageNumber);
+    pageFrame.appendChild(image);
+    canvas.width = 0;
+    canvas.height = 0;
+    const previousFrame = container.querySelector('.pdf-page-frame');
+    if (previousFrame) previousFrame.remove();
+    const loading = container.querySelector('.pdf-page-loading');
+    if (loading) loading.remove();
+    const navigation = container.querySelector('.pdf-page-navigation');
+    container.insertBefore(pageFrame, navigation || null);
+    const scoreState = scoreSyncStates.get(container);
+    if (scoreState) {
+        attachScoreOverlay(scoreState, pageNumber);
+        if (activeMidiPlayback && activeMidiPlayback.syncState === scoreState) {
+            updateSynchronizedScore(scoreState, Number(activeMidiPlayback.progress.value));
+        }
+    }
+}
+
+function updatePdfPageControls(container, pageNumber, pageCount) {
+    const navigation = container.querySelector('.pdf-page-navigation');
+    if (!navigation) return;
+
+    const previousButton = navigation.querySelector('[data-page-direction="previous"]');
+    const nextButton = navigation.querySelector('[data-page-direction="next"]');
+    const pageLabel = navigation.querySelector('.pdf-page-count');
+    previousButton.disabled = pageNumber <= 1;
+    nextButton.disabled = pageNumber >= pageCount;
+    pageLabel.textContent = `Page ${pageNumber} of ${pageCount}`;
+}
+
+async function showPdfPage(container, pdf, pageNumber, requestId) {
+    const pageRequestId = `${requestId}-${Math.random()}`;
+    container.dataset.pdfPageRequestId = pageRequestId;
+    const page = Math.min(Math.max(pageNumber, 1), pdf.numPages);
+    container.dataset.currentPage = String(page);
+    updatePdfPageControls(container, page, pdf.numPages);
+
+    const existingFrame = container.querySelector('.pdf-page-frame');
+    if (existingFrame) existingFrame.remove();
+    let loading = container.querySelector('.pdf-page-loading');
+    if (!loading) {
+        loading = document.createElement('div');
+        loading.className = 'pdf-loading pdf-page-loading';
+        loading.textContent = 'Rendering page...';
+        container.appendChild(loading);
+    }
+
+    await renderPdfPage(pdf, page, container, requestId, pageRequestId);
 }
 
 async function renderPdfViewer(container) {
@@ -91,30 +155,206 @@ async function renderPdfViewer(container) {
     const requestId = String(Date.now()) + Math.random();
     container.dataset.pdfRequestId = requestId;
     container.classList.add('pdf-viewer-container');
-    container.innerHTML = '<div class="pdf-loading">Loading PDF...</div>';
+    container.innerHTML = '<div class="pdf-loading">Loading sheet...</div>';
 
     try {
-        await loadPdfJs();
-        window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-            'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-
-        const pdf = await window.pdfjsLib.getDocument(pdfUrl).promise;
+        let state = pdfDocuments.get(container);
+        if (!state || state.url !== pdfUrl) {
+            await loadPdfJs();
+            window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+                'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+            const pdf = await window.pdfjsLib.getDocument(pdfUrl).promise;
+            state = { url: pdfUrl, pdf };
+            pdfDocuments.set(container, state);
+        }
         if (container.dataset.pdfRequestId !== requestId) return;
 
         container.innerHTML = '';
-        for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
-            await renderPdfPage(
-                pdf,
-                pageNumber,
-                container,
-                () => container.dataset.pdfRequestId === requestId
-            );
-        }
+        const navigation = document.createElement('div');
+        navigation.className = 'pdf-page-navigation';
+        const previousButton = document.createElement('button');
+        previousButton.type = 'button';
+        previousButton.className = 'pdf-page-button';
+        previousButton.dataset.pageDirection = 'previous';
+        previousButton.textContent = 'Previous';
+        const pageLabel = document.createElement('span');
+        pageLabel.className = 'pdf-page-count';
+        const nextButton = document.createElement('button');
+        nextButton.type = 'button';
+        nextButton.className = 'pdf-page-button';
+        nextButton.dataset.pageDirection = 'next';
+        nextButton.textContent = 'Next';
+        navigation.append(previousButton, pageLabel, nextButton);
+        container.append(navigation);
+
+        const pageNumber = Math.min(
+            Math.max(Number(container.dataset.currentPage) || 1, 1),
+            state.pdf.numPages
+        );
+        previousButton.addEventListener('click', () => {
+            showPdfPage(container, state.pdf, Number(container.dataset.currentPage) - 1, requestId)
+                .catch(error => {
+                    console.error('Error rendering PDF page:', error);
+                    container.innerHTML = '<div class="pdf-error">Failed to render this page.</div>';
+                });
+        });
+        nextButton.addEventListener('click', () => {
+            showPdfPage(container, state.pdf, Number(container.dataset.currentPage) + 1, requestId)
+                .catch(error => {
+                    console.error('Error rendering PDF page:', error);
+                    container.innerHTML = '<div class="pdf-error">Failed to render this page.</div>';
+                });
+        });
+        await showPdfPage(container, state.pdf, pageNumber, requestId);
     } catch (error) {
         console.error('Error loading PDF:', error);
         if (container.dataset.pdfRequestId !== requestId) return;
         container.innerHTML =
             `<div class="pdf-error">Failed to load PDF. <a href="${pdfUrl}" target="_blank" rel="noopener noreferrer">Download instead</a></div>`;
+    }
+}
+
+function getScoreSyncContainer(viewer) {
+    let container = viewer.nextElementSibling;
+    if (!container || !container.classList.contains('score-sync-viewer')) {
+        container = document.createElement('div');
+        container.className = 'score-sync-viewer';
+        container.hidden = true;
+        viewer.insertAdjacentElement('afterend', container);
+    }
+    return container;
+}
+
+async function loadScoreSync(viewer, instrument, theme, forceReload = false) {
+    const container = getScoreSyncContainer(viewer);
+    const baseUrl = viewer.getAttribute('data-pdf')
+        .replace(/_(dark|light|vintage)\.pdf$/i, '');
+    const manifestUrl = `${baseUrl}_sync.json`;
+    container.dataset.theme = theme;
+    const previousState = scoreSyncStates.get(viewer);
+
+    if (!forceReload && previousState && previousState.key === manifestUrl) {
+        attachScoreOverlay(previousState, Number(viewer.dataset.currentPage) || 1);
+        return previousState;
+    }
+    if (forceReload) scoreSyncStates.delete(viewer);
+
+    const requestId = `${Date.now()}-${Math.random()}`;
+    viewer.dataset.syncRequestId = requestId;
+    container.hidden = true;
+    container.replaceChildren();
+
+    try {
+        const manifestResponse = await fetch(manifestUrl);
+        if (!manifestResponse.ok) {
+            throw new Error(`Failed to load synchronized score (${manifestResponse.status}).`);
+        }
+        const manifest = await manifestResponse.json();
+        if (viewer.dataset.syncRequestId !== requestId) return null;
+        if (!Array.isArray(manifest.pages) || !Array.isArray(manifest.events)) {
+            throw new Error('The synchronized score manifest is invalid.');
+        }
+        container.innerHTML = '';
+        const scoreState = {
+            key: manifestUrl,
+            viewer,
+            events: manifest.events,
+            container,
+            pages: [],
+            eventNodes: new Map(),
+            activeEventIds: new Set(),
+            markers: new Map(),
+            currentPageIndex: 0,
+            currentFrame: null
+        };
+
+        for (const [pageIndex, pageFile] of manifest.pages.entries()) {
+            const pageUrl = new URL(pageFile, new URL(manifestUrl, document.baseURI));
+            const pageResponse = await fetch(pageUrl);
+            if (!pageResponse.ok) {
+                throw new Error(`Failed to load synchronized score page (${pageResponse.status}).`);
+            }
+
+            const svgText = await pageResponse.text();
+            if (viewer.dataset.syncRequestId !== requestId) return null;
+            const svgDocument = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+            const svgRoot = svgDocument.documentElement;
+            if (svgRoot.localName !== 'svg' || svgDocument.querySelector('parsererror')) {
+                throw new Error('The synchronized score contains invalid SVG.');
+            }
+
+            const importedSvg = document.importNode(svgRoot, true);
+            importedSvg.classList.add('score-marker-overlay');
+            importedSvg.setAttribute('aria-hidden', 'true');
+
+            importedSvg.querySelectorAll('[data-event-id]').forEach(noteElement => {
+                const eventId = noteElement.getAttribute('data-event-id');
+                if (!scoreState.eventNodes.has(eventId)) {
+                    scoreState.eventNodes.set(eventId, []);
+                }
+                scoreState.eventNodes.get(eventId).push({
+                    element: noteElement,
+                    pageIndex,
+                    svg: importedSvg
+                });
+            });
+            scoreState.pages.push({ svg: importedSvg });
+        }
+
+        if (viewer.dataset.syncRequestId !== requestId) return null;
+        if (!scoreState.pages.length || !scoreState.events.length) {
+            throw new Error('No synchronized note data is available for this score.');
+        }
+        const pdfState = pdfDocuments.get(viewer);
+        if (!pdfState) throw new Error('The original PDF is not ready for score following.');
+        if (pdfState.pdf.numPages !== scoreState.pages.length) {
+            throw new Error('The score overlay page count does not match the original PDF.');
+        }
+        scoreSyncStates.set(viewer, scoreState);
+        attachScoreOverlay(scoreState, Number(viewer.dataset.currentPage) || 1);
+        return scoreState;
+    } catch (error) {
+        if (viewer.dataset.syncRequestId === requestId) {
+            container.innerHTML = `<div class="pdf-error">${error.message}</div>`;
+        }
+        throw error;
+    }
+}
+
+function attachScoreOverlay(scoreState, pageNumber) {
+    const pageIndex = Number(pageNumber) - 1;
+    const page = scoreState.pages[pageIndex];
+    const frame = scoreState.viewer.querySelector('.pdf-page-frame');
+    if (!page || !frame) return false;
+    if (scoreState.currentPageIndex === pageIndex && scoreState.currentFrame === frame) {
+        return true;
+    }
+
+    scoreState.pages.forEach(scorePage => scorePage.svg.remove());
+    scoreState.markers.forEach(note => {
+        note.classList.remove('score-note-glow');
+        note.style.removeProperty('--score-note-color');
+    });
+    scoreState.markers.clear();
+    scoreState.activeEventIds.clear();
+    scoreState.currentPageIndex = pageIndex;
+    scoreState.currentFrame = frame;
+    frame.appendChild(page.svg);
+    return true;
+}
+
+function setScoreFollowVisible(viewer, enabled) {
+    const container = getScoreSyncContainer(viewer);
+    viewer.hidden = false;
+    viewer.classList.toggle('is-score-following', enabled);
+    container.hidden = true;
+    if (!enabled) {
+        const scoreState = scoreSyncStates.get(viewer);
+        if (scoreState) {
+            clearSynchronizedScore(scoreState);
+            scoreState.pages.forEach(page => page.svg.remove());
+            scoreState.currentFrame = null;
+        }
     }
 }
 
@@ -161,9 +401,13 @@ function initializeSheetMediaControls() {
         });
 
         themeSelect.value = 'dark';
+        viewer.dataset.theme = themeSelect.value;
+        viewer.dataset.scoreInstrument = card.dataset.category;
         themeSelect.addEventListener('change', () => {
             viewer.setAttribute('data-pdf', `${sheetBaseUrl}_${themeSelect.value}.pdf`);
+            viewer.dataset.theme = themeSelect.value;
             renderPdfViewer(viewer);
+            viewer.dispatchEvent(new Event('scorethemechange'));
         });
         themeLabel.appendChild(themeSelect);
 
@@ -172,6 +416,164 @@ function initializeSheetMediaControls() {
     });
 
     initializeSheetAudioPlayer();
+}
+
+function getInstrumentSheetViewer(instrument) {
+    const card = document.querySelector(`.sheet-card[data-category="${instrument}"]`);
+    return card ? card.querySelector('.pdf-viewer') : null;
+}
+
+function showInstrumentSheet(instrument) {
+    const filterButton = document.querySelector(`.filter-btn[data-filter="${instrument}"]`);
+    if (filterButton && !filterButton.classList.contains('active')) {
+        filterButton.click();
+    }
+}
+
+function noteNameFromMidi(midi) {
+    const names = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
+    return `${names[midi % 12]}${Math.floor(midi / 12) - 1}`;
+}
+
+const noteThemeColors = {
+    dark: '#22d3ee',
+    light: '#d4a017',
+    vintage: '#22c55e'
+};
+
+function getNoteColor(theme) {
+    return noteThemeColors[theme] || noteThemeColors.dark;
+}
+
+function renderInstrumentVisualizer(container, instrument) {
+    container.replaceChildren();
+    container.classList.toggle('is-guitar', instrument === 'guitar');
+    container.classList.toggle('is-piano', instrument === 'piano');
+
+    const heading = document.createElement('h3');
+    heading.textContent = instrument === 'guitar' ? 'Guitar fretboard' : 'Piano keyboard';
+    container.appendChild(heading);
+
+    if (instrument === 'guitar') {
+        const fretboard = document.createElement('div');
+        fretboard.className = 'guitar-fretboard';
+        const stringTunings = [64, 59, 55, 50, 45, 40];
+        const fretCount = 24;
+        const candidatesByMidi = new Map();
+
+        stringTunings.forEach((openMidi, stringIndex) => {
+            const stringRow = document.createElement('div');
+            stringRow.className = 'guitar-string-row';
+            stringRow.setAttribute('aria-label', `String ${stringIndex + 1}`);
+
+            for (let fret = 0; fret <= fretCount; fret++) {
+                const cell = document.createElement('div');
+                cell.className = 'guitar-fret-cell';
+                cell.dataset.fret = String(fret);
+                if (fret === 0) cell.classList.add('is-open-string');
+                if (
+                    stringIndex === 2
+                    && [3, 5, 7, 9, 12, 15, 17, 19, 21, 24].includes(fret)
+                ) {
+                    cell.classList.add('has-position-marker');
+                }
+                if (fret === 0 || fret === 5 || fret === 7 || fret === 9 || fret === 12 || fret === 15 || fret === 17 || fret === 19 || fret === 21 || fret === 24) {
+                    const label = document.createElement('span');
+                    label.textContent = fret === 0 ? noteNameFromMidi(openMidi) : '';
+                    cell.appendChild(label);
+                }
+                const midi = openMidi + fret;
+                if (!candidatesByMidi.has(midi)) candidatesByMidi.set(midi, []);
+                candidatesByMidi.get(midi).push({ cell, fret, stringIndex });
+                stringRow.appendChild(cell);
+            }
+
+            fretboard.appendChild(stringRow);
+        });
+
+        candidatesByMidi.forEach((candidates, midi) => {
+            candidates.sort((left, right) =>
+                left.fret - right.fret || left.stringIndex - right.stringIndex
+            );
+            const cell = candidates[0].cell;
+            cell.dataset.midi = String(midi);
+        });
+
+        container.appendChild(fretboard);
+        return;
+    }
+
+    const keyboard = document.createElement('div');
+    keyboard.className = 'piano-keyboard';
+    const firstMidi = 0;
+    const lastMidi = 127;
+    const blackPitchClasses = new Set([1, 3, 6, 8, 10]);
+    const whiteNotes = [];
+
+    for (let midi = firstMidi; midi <= lastMidi; midi++) {
+        if (!blackPitchClasses.has(midi % 12)) whiteNotes.push(midi);
+    }
+
+    whiteNotes.forEach(midi => {
+        const key = document.createElement('div');
+        key.className = 'piano-key piano-key-white';
+        key.dataset.midi = String(midi);
+        if (midi % 12 === 0) {
+            const label = document.createElement('span');
+            label.className = 'piano-key-label';
+            label.textContent = noteNameFromMidi(midi);
+            key.appendChild(label);
+        }
+        keyboard.appendChild(key);
+    });
+
+    for (let midi = firstMidi; midi <= lastMidi; midi++) {
+        if (!blackPitchClasses.has(midi % 12)) continue;
+        const key = document.createElement('div');
+        key.className = 'piano-key piano-key-black';
+        key.dataset.midi = String(midi);
+        const precedingWhites = whiteNotes.filter(whiteMidi => whiteMidi < midi).length;
+        key.style.left = `${((precedingWhites - 0.3) / whiteNotes.length) * 100}%`;
+        key.style.width = `${(0.6 / whiteNotes.length) * 100}%`;
+        keyboard.appendChild(key);
+    }
+
+    container.appendChild(keyboard);
+}
+
+function updateInstrumentVisualizer(playback, elapsed) {
+    const previousElapsed = Number.isFinite(playback.lastVisualizerElapsed)
+        ? playback.lastVisualizerElapsed
+        : -0.001;
+    const movingForward = elapsed >= previousElapsed;
+    playback.lastVisualizerElapsed = elapsed;
+    if (!playback.visualizerToggle.checked) return;
+
+    const activeMidiNotes = new Set();
+    const triggeredMidiNotes = new Set();
+    playback.notes.forEach(note => {
+        if (elapsed < 0) return;
+        if (note.time <= elapsed && note.time + note.duration > elapsed) {
+            activeMidiNotes.add(note.midi);
+        }
+        if (movingForward && note.time > previousElapsed && note.time <= elapsed) {
+            triggeredMidiNotes.add(note.midi);
+        }
+    });
+
+    const theme = playback.viewer.dataset.theme || 'dark';
+    playback.visualizer.querySelectorAll('[data-midi]').forEach(key => {
+        const midi = Number(key.dataset.midi);
+        key.classList.toggle('is-active', activeMidiNotes.has(midi));
+        key.style.setProperty('--note-color', getNoteColor(theme));
+        if (triggeredMidiNotes.has(midi)) {
+            key.classList.remove('is-triggered');
+            void key.offsetWidth;
+            key.classList.add('is-triggered');
+        } else if (elapsed < 0) {
+            key.classList.remove('is-triggered');
+        }
+    });
 }
 
 function initializeSheetAudioPlayer() {
@@ -219,7 +621,7 @@ function initializeSheetAudioPlayer() {
 
     const description = document.createElement('p');
     description.className = 'sheet-audio-description';
-    description.textContent = 'Choose an instrument to play its MIDI recording with sampled sounds.';
+    description.textContent = 'Choose a piano or guitar recording. Page turns stay manual; score following and the instrument display are optional.';
 
     const controls = document.createElement('div');
     controls.className = 'sheet-audio-controls';
@@ -246,6 +648,26 @@ function initializeSheetAudioPlayer() {
     playButton.type = 'button';
     playButton.textContent = '▶ Play';
 
+    const options = document.createElement('div');
+    options.className = 'sheet-audio-options';
+    const followLabel = document.createElement('label');
+    followLabel.className = 'sheet-audio-option';
+    const followToggle = document.createElement('input');
+    followToggle.type = 'checkbox';
+    followToggle.className = 'sheet-audio-follow-toggle';
+    followLabel.append(followToggle, document.createTextNode('Follow notes on score'));
+
+    const visualizerLabel = document.createElement('label');
+    visualizerLabel.className = 'sheet-audio-option';
+    const visualizerToggle = document.createElement('input');
+    visualizerToggle.type = 'checkbox';
+    visualizerToggle.className = 'sheet-audio-visualizer-toggle';
+    visualizerLabel.append(visualizerToggle, document.createTextNode('Show keyboard / fretboard'));
+
+    const visualizer = document.createElement('div');
+    visualizer.className = 'instrument-visualizer';
+    visualizer.hidden = true;
+
     const progressRow = document.createElement('div');
     progressRow.className = 'sheet-audio-progress-row';
 
@@ -269,9 +691,82 @@ function initializeSheetAudioPlayer() {
 
     instrumentLabel.appendChild(instrumentSelect);
     controls.append(instrumentLabel, playButton);
+    options.append(followLabel, visualizerLabel);
     progressRow.append(progress, progressLabel);
-    audioContainer.append(heading, description, controls, progressRow, status);
+    audioContainer.append(heading, description, controls, options, visualizer, progressRow, status);
     insertionPoint.insertAdjacentElement('afterend', audioContainer);
+
+    let activeScoreViewer = null;
+    let syncState = null;
+    let scoreFollowRequest = 0;
+
+    async function refreshScoreFollow(forceReload) {
+        const requestId = ++scoreFollowRequest;
+        if (activeScoreViewer && activeScoreViewer !== getInstrumentSheetViewer(instrumentSelect.value)) {
+            activeScoreViewer.dataset.syncRequestId = `cancelled-${requestId}`;
+            setScoreFollowVisible(activeScoreViewer, false);
+        }
+
+        const viewer = getInstrumentSheetViewer(instrumentSelect.value);
+        activeScoreViewer = viewer;
+        if (!followToggle.checked || !viewer) {
+            if (viewer) {
+                viewer.dataset.syncRequestId = `cancelled-${requestId}`;
+                setScoreFollowVisible(viewer, false);
+            }
+            syncState = null;
+            if (activeMidiPlayback && activeMidiPlayback.followToggle === followToggle) {
+                clearSynchronizedScore(activeMidiPlayback.syncState);
+                activeMidiPlayback.syncState = null;
+            }
+            return null;
+        }
+
+        setScoreFollowVisible(viewer, true);
+        if (forceReload) {
+            clearSynchronizedScore(syncState);
+            syncState = null;
+            if (activeMidiPlayback && activeMidiPlayback.followToggle === followToggle) {
+                activeMidiPlayback.syncState = null;
+            }
+        }
+        status.textContent = 'Loading synchronized score…';
+        try {
+            const loadedState = await loadScoreSync(
+                viewer,
+                instrumentSelect.value,
+                viewer.dataset.theme || 'dark',
+                Boolean(forceReload)
+            );
+            if (requestId !== scoreFollowRequest || !loadedState) return null;
+            syncState = loadedState;
+            if (activeMidiPlayback && activeMidiPlayback.followToggle === followToggle) {
+                activeMidiPlayback.syncState = syncState;
+                updateMidiProgress(activeMidiPlayback);
+            }
+            status.textContent = `${instrumentSelect.value === 'guitar' ? 'Guitar' : 'Piano'} score following is ready.`;
+            return syncState;
+        } catch (error) {
+            if (requestId !== scoreFollowRequest) return null;
+            followToggle.checked = false;
+            setScoreFollowVisible(viewer, false);
+            syncState = null;
+            status.textContent = `Score following unavailable: ${error.message}`;
+            if (activeMidiPlayback && activeMidiPlayback.followToggle === followToggle) {
+                clearSynchronizedScore(activeMidiPlayback.syncState);
+                activeMidiPlayback.syncState = null;
+            }
+            return null;
+        }
+    }
+
+    document.querySelectorAll('.sheet-card .pdf-viewer').forEach(viewer => {
+        viewer.addEventListener('scorethemechange', () => {
+            if (followToggle.checked && viewer === getInstrumentSheetViewer(instrumentSelect.value)) {
+                refreshScoreFollow(false);
+            }
+        });
+    });
 
     function updateInstrument() {
         if (activeMidiPlayback) stopMidiPlayback('Playback stopped.');
@@ -289,9 +784,51 @@ function initializeSheetAudioPlayer() {
         status.textContent = available
             ? `${selectedInstrument.label} MIDI is ready.`
             : `${selectedInstrument ? selectedInstrument.label : 'This option'} isn't available.`;
+
+        showInstrumentSheet(instrumentSelect.value);
+        const hasInstrumentVisualizer = selectedInstrument
+            && selectedInstrument.available
+            && (selectedInstrument.value === 'piano' || selectedInstrument.value === 'guitar');
+        visualizerToggle.disabled = !hasInstrumentVisualizer;
+        followToggle.disabled = !getInstrumentSheetViewer(instrumentSelect.value);
+        if (hasInstrumentVisualizer) {
+            renderInstrumentVisualizer(visualizer, instrumentSelect.value);
+            visualizer.hidden = !visualizerToggle.checked;
+        } else {
+            visualizer.replaceChildren();
+            visualizer.hidden = true;
+        }
+        refreshScoreFollow(false);
     }
 
+    document.querySelectorAll('.filter-btn[data-filter="piano"], .filter-btn[data-filter="guitar"]')
+        .forEach(filterButton => {
+            filterButton.addEventListener('click', () => {
+                const instrument = filterButton.dataset.filter;
+                const available = instruments.some(
+                    item => item.value === instrument && item.available
+                );
+                if (available && instrumentSelect.value !== instrument) {
+                    instrumentSelect.value = instrument;
+                    updateInstrument();
+                }
+            });
+        });
+
     instrumentSelect.addEventListener('change', updateInstrument);
+    followToggle.addEventListener('change', () => refreshScoreFollow(false));
+    visualizerToggle.addEventListener('change', () => {
+        visualizer.hidden = !visualizerToggle.checked;
+        if (visualizerToggle.checked) {
+            renderInstrumentVisualizer(visualizer, instrumentSelect.value);
+            if (activeMidiPlayback && activeMidiPlayback.visualizer === visualizer) {
+                updateInstrumentVisualizer(
+                    activeMidiPlayback,
+                    Math.max(0, activeMidiPlayback.audioContext.currentTime - activeMidiPlayback.startTime)
+                );
+            }
+        }
+    });
     progress.addEventListener('input', () => {
         const playback = activeMidiPlayback;
         if (!playback || playback.progress !== progress) return;
@@ -307,7 +844,7 @@ function initializeSheetAudioPlayer() {
         playback.isSeeking = false;
         seekMidiPlayback(playback, Number(progress.value));
     });
-    playButton.addEventListener('click', () => {
+    playButton.addEventListener('click', async () => {
         if (activeMidiPlayback && activeMidiPlayback.button === playButton) {
             stopMidiPlayback('Playback stopped.');
             return;
@@ -321,9 +858,25 @@ function initializeSheetAudioPlayer() {
             return;
         }
 
+        if (followToggle.checked && !syncState) {
+            await refreshScoreFollow(false);
+            if (followToggle.checked && !syncState) return;
+        }
+
         startMidiPlayback(
             `${sheetBaseUrl}_(${selectedInstrument.value}).mid`,
-            { button: playButton, instrumentSelect, progress, progressLabel, status }
+            {
+                button: playButton,
+                instrumentSelect,
+                progress,
+                progressLabel,
+                status,
+                viewer: getInstrumentSheetViewer(selectedInstrument.value),
+                followToggle,
+                syncState,
+                visualizer,
+                visualizerToggle
+            }
         );
     });
 
@@ -354,6 +907,63 @@ function updateMidiProgress(playback) {
     playback.progress.value = elapsed;
     playback.progressLabel.textContent =
         `${formatMidiTime(elapsed)} / ${formatMidiTime(playback.duration)}`;
+    updateInstrumentVisualizer(playback, elapsed);
+    if (playback.followToggle.checked && playback.syncState) {
+        updateSynchronizedScore(playback.syncState, elapsed);
+    }
+}
+
+function updateSynchronizedScore(scoreState, elapsed) {
+    const activeEvents = scoreState.events.filter(
+        event => event.start <= elapsed && event.end + 0.35 > elapsed
+    );
+    const pageNumber = Number(scoreState.viewer.dataset.currentPage) || 1;
+    if (!attachScoreOverlay(scoreState, pageNumber)) return;
+    const currentPageIndex = scoreState.currentPageIndex;
+    const activeEventIds = new Set();
+
+    activeEvents.forEach(event => {
+        const eventId = String(event.id);
+        const nodes = (scoreState.eventNodes.get(eventId) || [])
+            .filter(node => node.pageIndex === currentPageIndex);
+        if (!nodes.length) return;
+        activeEventIds.add(eventId);
+
+        if (!scoreState.markers.has(eventId)) {
+            const noteNode = nodes.reduce((smallest, candidate) => {
+                const bounds = candidate.element.getBBox();
+                const area = bounds.width * bounds.height;
+                return !smallest || area < smallest.area
+                    ? { element: candidate.element, area }
+                    : smallest;
+            }, null);
+            noteNode.element.classList.add('score-note-glow');
+            noteNode.element.style.setProperty(
+                '--score-note-color',
+                getNoteColor(scoreState.container.dataset.theme)
+            );
+            scoreState.markers.set(eventId, noteNode.element);
+        }
+    });
+
+    scoreState.markers.forEach((note, eventId) => {
+        if (!activeEventIds.has(eventId)) {
+            note.classList.remove('score-note-glow');
+            note.style.removeProperty('--score-note-color');
+            scoreState.markers.delete(eventId);
+        }
+    });
+    scoreState.activeEventIds = activeEventIds;
+}
+
+function clearSynchronizedScore(scoreState) {
+    if (!scoreState) return;
+    scoreState.markers.forEach(note => {
+        note.classList.remove('score-note-glow');
+        note.style.removeProperty('--score-note-color');
+    });
+    scoreState.markers.clear();
+    scoreState.activeEventIds.clear();
 }
 
 function scheduleMidiNotes(playback, position) {
@@ -390,6 +1000,7 @@ function seekMidiPlayback(playback, position) {
     playback.progress.value = seekPosition;
     playback.progressLabel.textContent =
         `${formatMidiTime(seekPosition)} / ${formatMidiTime(playback.duration)}`;
+    playback.lastVisualizerElapsed = seekPosition - 0.001;
     scheduleMidiNotes(playback, seekPosition);
 }
 
@@ -411,6 +1022,8 @@ function stopMidiPlayback(statusMessage) {
     window.clearTimeout(playback.timeout);
     window.clearInterval(playback.progressInterval);
     updateMidiProgress(playback);
+    clearSynchronizedScore(playback.syncState);
+    updateInstrumentVisualizer(playback, -1);
     if (statusMessage === 'Playback finished.') {
         playback.progress.value = playback.duration;
     }
@@ -427,7 +1040,18 @@ function stopMidiPlayback(statusMessage) {
 
 async function startMidiPlayback(midiUrl, controls) {
     if (pendingMidiButton) return;
-    const { button, instrumentSelect, progress, progressLabel, status } = controls;
+    const {
+        button,
+        instrumentSelect,
+        progress,
+        progressLabel,
+        status,
+        viewer,
+        followToggle,
+        syncState,
+        visualizer,
+        visualizerToggle
+    } = controls;
     pendingMidiButton = button;
     stopMidiPlayback('Playback stopped.');
     button.disabled = true;
@@ -459,6 +1083,7 @@ async function startMidiPlayback(midiUrl, controls) {
         const midi = new midiModule.Midi(await response.arrayBuffer());
         const notes = midi.tracks.flatMap(track => track.notes);
         if (!notes.length) throw new Error('The MIDI file contains no playable notes.');
+        renderInstrumentVisualizer(visualizer, instrumentSelect.value);
         const duration = notes.reduce(
             (lastNoteEnd, note) => Math.max(lastNoteEnd, note.time + note.duration),
             Math.max(midi.duration, 0.1)
@@ -488,7 +1113,13 @@ async function startMidiPlayback(midiUrl, controls) {
             progressLabel,
             status,
             duration,
+            viewer,
+            followToggle,
+            syncState,
+            visualizer,
+            visualizerToggle,
             isSeeking: false,
+            lastVisualizerElapsed: -0.001,
             timeout: null,
             progressInterval: null
         };
